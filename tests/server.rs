@@ -699,6 +699,120 @@ async fn restart_persistence() {
     );
 }
 
+/// A node that was leader must persist its *own* log entries, not just the
+/// state machine data they produce. `log()` is the leader-side append path
+/// (`insert`, `delete`, `add_server`, `remove_server`); entries only reach
+/// `__raft_log` via `append_entry` on followers, so a leader that never
+/// receives that RPC has to write them itself.
+#[tokio::test]
+#[serial]
+async fn leader_restart_accepts_new_writes() {
+    let node = build_node("127.0.0.1", vec![]);
+    let node_ref = node.clone();
+    let handle = tokio::spawn(async move {
+        let _ = node_ref.start().await;
+    });
+    node.wait_for_leader(Duration::from_secs(2)).await.unwrap();
+
+    let mut client = get_client().await.unwrap();
+    client
+        .insert::<String>("before_restart", "one".into())
+        .await
+        .unwrap();
+    // Let the entry commit and apply before simulating the crash.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    node.shutdown();
+    handle.abort();
+    drop(node);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Restart from the same data directory.
+    let restarted = build_node_persist("127.0.0.1", vec![]);
+    let restarted_ref = restarted.clone();
+    tokio::spawn(async move {
+        let _ = restarted_ref.start().await;
+    });
+    restarted
+        .wait_for_leader(Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    // If the leader's entries never reached __raft_log, last_log_index restarts
+    // at 0 while committed_index is restored from the persisted last_applied.
+    // The commit loop then iterates an empty range, this entry never commits,
+    // and the insert fails on the 5s server-side commit timeout.
+    let mut client2 = get_client().await.unwrap();
+    client2
+        .insert::<String>("after_restart", "two".into())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        Some("one".to_string()),
+        client2.get::<String>("before_restart").await.unwrap()
+    );
+    assert_eq!(
+        Some("two".to_string()),
+        client2.get::<String>("after_restart").await.unwrap()
+    );
+}
+
+/// Cluster membership lives in `Action::Configure` entries, which also go
+/// through `log()`. A restarted leader rebuilds `get_cluster()` from its
+/// persisted log, so an unpersisted config change silently reverts the node
+/// to its bootstrap peer list.
+#[tokio::test]
+#[serial]
+async fn leader_restart_preserves_cluster_config() {
+    let leader = build_node("127.0.0.1", vec![]);
+    let follower = build_node("127.0.0.2", vec!["127.0.0.1"]);
+
+    let leader_ref = leader.clone();
+    let leader_handle = tokio::spawn(async move {
+        let _ = leader_ref.start().await;
+    });
+    leader
+        .wait_for_leader(Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let follower_ref = follower.clone();
+    let follower_handle = tokio::spawn(async move {
+        let _ = follower_ref.start().await;
+    });
+    // Wait for the follower to join via add_server.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(2, leader.get_cluster().await.unwrap().len());
+
+    let follower_id = follower.get_id();
+
+    leader.shutdown();
+    leader_handle.abort();
+    drop(leader);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Rebuild with an empty bootstrap peer list: the only route back to a
+    // 2-member cluster is the Configure entry in the persisted Raft log.
+    // Asserted before start() so the result cannot depend on re-election.
+    let restarted = build_node_persist("127.0.0.1", vec![]);
+    let cluster = restarted.get_cluster().await.unwrap();
+
+    assert_eq!(
+        2,
+        cluster.len(),
+        "restarted leader lost its cluster config: {:?}",
+        cluster
+    );
+    assert!(
+        cluster.contains_key(&follower_id),
+        "restarted leader forgot the follower it had added"
+    );
+
+    follower.shutdown();
+    follower_handle.abort();
+}
+
 #[tokio::test]
 #[serial]
 async fn subscriber_replication() {

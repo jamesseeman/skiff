@@ -15,6 +15,7 @@ service Skiff {
   rpc RequestVote(VoteRequest) returns (VoteReply);
   rpc AddServer(ServerRequest) returns (ServerReply);
   rpc RemoveServer(ServerRequest) returns (ServerReply);
+  rpc InstallSnapshot(SnapshotRequest) returns (SnapshotReply);
 }
 
 message GetRequest {
@@ -114,4 +115,19 @@ message SubscribeReply {
   string key = 1;
   Action action = 2;
   optional bytes value = 3;
+}
+
+message SnapshotRequest {
+  uint32 term = 1;
+  string leaderId = 2;
+  uint32 lastIncludedIndex = 3;
+  uint32 lastIncludedTerm = 4;
+  uint32 offset = 5;
+  bytes data = 6;
+  bool done = 7;
+}
+
+message SnapshotReply {
+  uint32 term = 1;
+  bool success = 2;
 }

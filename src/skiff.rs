@@ -3,6 +3,7 @@ pub(crate) mod skiff_proto {
 }
 
 use crate::error::Error;
+use crate::skiff::skiff_proto::{SnapshotReply, SnapshotRequest};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use skiff_proto::{
@@ -14,6 +15,7 @@ use skiff_proto::{
     ServerRequest, SubscribeReply, SubscribeRequest, VoteReply, VoteRequest,
 };
 use std::cmp::min;
+use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
 use std::{collections::HashMap, str::FromStr};
@@ -130,6 +132,10 @@ fn load_raft_state(conn: &sled::Db) -> Result<(u32, Option<Uuid>, Vec<Log>, u32)
     Ok((current_term, voted_for, log, last_applied))
 }
 
+fn take_snapshot(_conn: &sled::Db) -> Result<(u32, u32, Vec<u8>), Error> {
+    todo!()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Action {
     Insert(String, Vec<u8>),
@@ -197,7 +203,7 @@ impl Skiff {
     pub(crate) fn new(
         address: Ipv4Addr,
         port: u16,
-        data_dir: String,
+        data_dir: impl AsRef<Path>,
         peers: Vec<Ipv4Addr>,
     ) -> Result<Self, Error> {
         let conn = sled::open(data_dir)?;
@@ -415,8 +421,8 @@ impl Skiff {
     }
 
     async fn drop_peer_client(&self, id: &Uuid) {
-        let mut lock = self.state.lock().await;
-        let _ = lock.peer_clients.remove(id);
+        let mut state = self.state.lock().await;
+        let _ = state.peer_clients.remove(id);
     }
 
     /// Return the node's current [`ElectionState`].
@@ -474,20 +480,24 @@ impl Skiff {
         self.state.lock().await.voted_for
     }
 
-    async fn log(&self, action: Action) -> Arc<(Mutex<bool>, Notify)> {
-        let mut lock = self.state.lock().await;
-        let current_term = lock.current_term;
-        let last_index = lock.log.last().map(|last: &Log| last.index).unwrap_or(0);
+    async fn log(&self, action: Action) -> Result<Arc<(Mutex<bool>, Notify)>, Error> {
+        let mut state = self.state.lock().await;
+        let current_term = state.current_term;
+        let last_index = state.log.last().map(|last: &Log| last.index).unwrap_or(0);
 
         let commit_pair = Arc::new((Mutex::new(false), Notify::new()));
-        lock.log.push(Log {
+        let log_entry = Log {
             index: last_index + 1,
             term: current_term,
             action,
             committed: commit_pair.clone(),
-        });
+        };
 
-        commit_pair
+        persist_log_entry(&state.conn, &log_entry)?;
+        state.conn.flush_async().await?;
+        state.log.push(log_entry);
+
+        Ok(commit_pair)
     }
 
     async fn get_prefixes(&self) -> Result<Vec<String>, Error> {
@@ -504,10 +514,15 @@ impl Skiff {
         let mut keys = vec![];
         let trees = self.get_prefixes().await?;
 
+        // sled::Db is an Arc, so we can clone it as a refcount bump
+        let conn = {
+            let state = self.state.lock().await;
+            state.conn.clone()
+        };
+
         // Todo: de-duplicate code
         if prefix.is_empty() || prefix == "/" {
-            let tree = self.state.lock().await.conn.open_tree("base")?;
-
+            let tree = conn.open_tree("base")?;
             tree.into_iter()
                 .keys()
                 .map(|key| String::from_utf8(key.unwrap().to_vec()).unwrap())
@@ -523,12 +538,7 @@ impl Skiff {
             };
 
             if tree_name.starts_with(prefix_trimmed) {
-                let tree = self
-                    .state
-                    .lock()
-                    .await
-                    .conn
-                    .open_tree(format!("base_{}", tree_name.replace("/", "_")))?;
+                let tree = conn.open_tree(format!("base_{}", tree_name.replace("/", "_")))?;
 
                 tree.into_iter()
                     .keys()
@@ -543,13 +553,13 @@ impl Skiff {
     }
 
     async fn get_logs(&self, peer: &Uuid) -> (u32, u32, Vec<skiff_proto::Log>) {
-        let lock = self.state.lock().await;
-        let log_next_index: &u32 = lock.next_index.get(peer).unwrap();
+        let state = self.state.lock().await;
+        let log_next_index: &u32 = state.next_index.get(peer).unwrap();
         let mut prev_log_index = 0;
         let mut prev_log_term = 0;
         let mut new_logs: Vec<skiff_proto::Log> = vec![];
 
-        for log in &lock.log {
+        for log in &state.log {
             // Get latest log that should already be in peer's log
             if log.index < *log_next_index && log.index > prev_log_index {
                 prev_log_index = log.index;
@@ -599,10 +609,14 @@ impl Skiff {
             .log
             .iter()
             .enumerate()
-            .filter(|(_, log)| log.index > last_applied)
+            .filter(|(_, log)| log.index > last_applied && log.index <= committed_index)
             .map(|(i, log)| (i, log.action.clone()))
             .collect();
 
+        let conn = {
+            let state = self.state.lock().await;
+            state.conn.clone()
+        };
         for (i, action) in new_logs {
             match action {
                 // Todo: handle and document difference between "key" and "/key"
@@ -612,31 +626,26 @@ impl Skiff {
                     let key = tree_parts.pop().unwrap();
 
                     let prefix = tree_parts.join("/");
-                    let tree_name =
-                        match prefix.len() {
-                            0 => "base".to_string(),
-                            _ => {
-                                let _ = self.state.lock().await.conn.update_and_fetch(
-                                    "trees",
-                                    |trees| match trees {
-                                        Some(tree_vec) => {
-                                            let mut updated_tree_vec =
-                                                bincode::deserialize::<Vec<String>>(tree_vec)
-                                                    .unwrap();
+                    let tree_name = match prefix.len() {
+                        0 => "base".to_string(),
+                        _ => {
+                            let _ = conn.update_and_fetch("trees", |trees| match trees {
+                                Some(tree_vec) => {
+                                    let mut updated_tree_vec =
+                                        bincode::deserialize::<Vec<String>>(tree_vec).unwrap();
 
-                                            if !updated_tree_vec.contains(&prefix) {
-                                                updated_tree_vec.push(prefix.clone());
-                                            }
+                                    if !updated_tree_vec.contains(&prefix) {
+                                        updated_tree_vec.push(prefix.clone());
+                                    }
 
-                                            Some(bincode::serialize(&updated_tree_vec).unwrap())
-                                        }
-                                        None => Some(bincode::serialize(&vec![&prefix]).unwrap()),
-                                    },
-                                );
+                                    Some(bincode::serialize(&updated_tree_vec).unwrap())
+                                }
+                                None => Some(bincode::serialize(&vec![&prefix]).unwrap()),
+                            });
 
-                                format!("base_{}", &prefix.replace("/", "_"))
-                            }
-                        };
+                            format!("base_{}", prefix.replace("/", "_"))
+                        }
+                    };
 
                     // Todo: maybe alert subscribers on delete
                     let mut subscribers = self.subscribers.lock().await;
@@ -661,7 +670,7 @@ impl Skiff {
                         }
                     }
 
-                    let tree = self.state.lock().await.conn.open_tree(tree_name)?;
+                    let tree = conn.open_tree(tree_name)?;
                     tree.insert(key, value)?;
                 }
                 Action::Delete(key) => {
@@ -671,19 +680,17 @@ impl Skiff {
                     let prefix = tree_parts.join("/");
                     let tree_name = match prefix.len() {
                         0 => "base".to_string(),
-                        _ => format!("base_{}", &prefix.replace("/", "_")),
+                        _ => format!("base_{}", prefix.replace("/", "_")),
                     };
 
-                    let trees = self.state.lock().await.conn.tree_names();
+                    let trees = conn.tree_names();
                     if trees.contains(&tree_name.as_bytes().into()) {
-                        let lock = self.state.lock().await;
-                        let tree = lock.conn.open_tree(&tree_name)?;
+                        let tree = conn.open_tree(&tree_name)?;
                         tree.remove(key)?;
 
                         if tree.is_empty() {
-                            let _ = lock.conn.drop_tree(&tree_name);
-                            let _ = lock.conn.update_and_fetch("trees", |trees| match trees {
-                                Some(tree_vec) => {
+                            let _ = conn.drop_tree(&tree_name);
+                            let _ = conn.update_and_fetch("trees", |trees| match trees {                                Some(tree_vec) => {
                                     let mut updated_tree_vec =
                                         bincode::deserialize::<Vec<String>>(tree_vec).unwrap();
 
@@ -703,11 +710,7 @@ impl Skiff {
                 }
                 Action::Configure(config) => {
                     // Todo: also save committed_index and last_applied for resuming operation later
-                    self.state
-                        .lock()
-                        .await
-                        .conn
-                        .insert("cluster", bincode::serialize(&config).unwrap())?;
+                    conn.insert("cluster", bincode::serialize(&config).unwrap())?;
                 }
             }
 
@@ -718,7 +721,6 @@ impl Skiff {
             }
         }
 
-        let conn = self.state.lock().await.conn.clone();
         persist_last_applied(&conn, committed_index)?;
         conn.flush_async().await.map_err(Error::SledError)?;
         self.state.lock().await.last_applied = committed_index;
@@ -764,7 +766,7 @@ impl Skiff {
                                         .log(Action::Configure(
                                             bincode::deserialize(&cluster).unwrap(),
                                         ))
-                                        .await;
+                                        .await?;
 
                                     joined_cluster = true;
 
@@ -780,9 +782,9 @@ impl Skiff {
                     return Err(Error::ClusterJoinFailed);
                 }
             }
-            // Todo: if we are lone node in cluster we can skip election timeout and make ourselves leader
 
-            let mut server1 = skiff.clone();
+            // Todo: if we are lone node in cluster we can skip election timeout and make ourselves leader
+            let server1 = skiff.clone();
             let _elections: tokio::task::JoinHandle<Result<(), Error>> = tokio::spawn(async move {
                 server1.election_manager().await?;
                 Ok(())
@@ -824,8 +826,94 @@ impl Skiff {
         Ok(())
     }
 
-    #[allow(unreachable_code)]
-    async fn election_manager(&mut self) -> Result<(), Error> {
+    async fn replicate_to_peers(&self) -> Result<(), Error> {
+        // todo: move peer connection + sending to separate thread so connection timeout
+        // doesn't result in election timeout
+        let last_log_index = self.get_last_log_index().await;
+        let committed_index = self.get_commit_index().await;
+        let current_term = self.get_current_term().await;
+        for peer in self.get_peers().await.keys() {
+            let (peer_last_log_index, peer_last_log_term, entries) = self.get_logs(peer).await;
+            let num_entries = entries.len();
+            let mut request = Request::new(EntryRequest {
+                term: current_term,
+                leader_id: self.id.to_string(),
+                prev_log_index: peer_last_log_index,
+                prev_log_term: peer_last_log_term,
+                entries,
+                leader_commit: committed_index,
+            });
+            // Todo: see if there's a more idiomatic way to set timeout
+            request.set_timeout(Duration::from_millis(300));
+
+            let client_arc = match self.get_peer_client(peer).await {
+                Ok(c) => c,
+                Err(_) => {
+                    self.drop_peer_client(peer).await;
+                    continue;
+                }
+            };
+            let mut client = client_arc.lock().await;
+            match client.append_entry(request).await {
+                Ok(response) => {
+                    let mut state = self.state.lock().await;
+                    match response.into_inner().success {
+                        true => {
+                            if num_entries > 0 {
+                                if let Some(value) = state.next_index.get_mut(peer) {
+                                    *value = last_log_index + 1;
+                                }
+
+                                if let Some(value) = state.match_index.get_mut(peer) {
+                                    *value = last_log_index;
+                                }
+                            }
+                        }
+                        false => {
+                            // Decrement next_index for peer
+                            if let Some(value) = state.next_index.get_mut(peer) {
+                                if *value > 1 {
+                                    *value -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.drop_peer_client(peer).await;
+                }
+            }
+        }
+
+        let num_peers = self.get_cluster().await?.len();
+        {
+            let mut state = self.state.lock().await;
+            for i in ((committed_index + 1)..=last_log_index).rev() {
+                // The number of peers where at least log index i has been applied (+1 for leader)
+                let num_peers_applied = state
+                    .match_index
+                    .iter()
+                    .filter(|(_, &applied_index)| applied_index >= i)
+                    .count()
+                    + 1;
+
+                // Never commit an entry from a previous term
+                let correct_term = !state
+                    .log
+                    .iter()
+                    .any(|log| log.index == i && log.term != current_term);
+
+                if (num_peers_applied > num_peers / 2) && correct_term {
+                    state.committed_index = i;
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn election_manager(&self) -> Result<(), Error> {
         let mut rng = StdRng::from_entropy();
 
         let mut rx_entries = self.rx_entries.lock().await;
@@ -835,73 +923,9 @@ impl Skiff {
             self.commit_logs().await?;
 
             if self.get_election_state().await == ElectionState::Leader {
-                // todo: refactor this block:
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(75)) => {
-
-                        // todo: move peer connection + sending to separate thread so connection timeout
-                        // doesn't result in election timeout
-                        let last_log_index = self.get_last_log_index().await;
-                        let committed_index = self.get_commit_index().await;
-                        let current_term = self.get_current_term().await;
-                        for peer in self.get_peers().await.keys() {
-                            let (peer_last_log_index, peer_last_log_term, entries) = self.get_logs(peer).await;
-                            let num_entries = entries.len();
-                            let mut request = Request::new(EntryRequest {
-                                term: current_term,
-                                leader_id: self.id.to_string(),
-                                prev_log_index: peer_last_log_index,
-                                prev_log_term: peer_last_log_term,
-                                entries,
-                                leader_commit: committed_index
-                            });
-                            // Todo: see if there's a more idiomatic way to set timeout
-                            request.set_timeout(Duration::from_millis(300));
-
-                            let client_arc = match self.get_peer_client(peer).await {
-                                Ok(c) => c,
-                                Err(_) => { self.drop_peer_client(peer).await; continue; }
-                            };
-                            let mut client = client_arc.lock().await;
-                            match client.append_entry(request).await {
-                                Ok(response) => {
-                                    match response.into_inner().success {
-                                        true => {
-                                            if num_entries > 0 {
-                                                if let Some(value) = self.state.lock().await.next_index.get_mut(peer) {
-                                                    *value = last_log_index + 1;
-                                                }
-
-                                                if let Some(value) = self.state.lock().await.match_index.get_mut(peer) {
-                                                    *value = last_log_index;
-                                                }
-                                            }
-                                        },
-                                        false => {
-                                            // Decrement next_index for peer
-                                            if let Some(value) = self.state.lock().await.next_index.get_mut(peer) {
-                                                *value -= 1;
-                                            }
-                                        }
-                                    }
-                                },
-                                Err(_) => { self.drop_peer_client(peer).await; }
-                            }
-                        }
-
-                        // Check if any logs should be commited
-                        // Iterating backwards from last log index to (commited_index + 1)
-                        let num_peers = self.get_cluster().await?.len();
-                        for i in ((committed_index + 1) ..=last_log_index).rev() {
-                            // The number of peers where at least log index i has been applied (+1 for leader)
-                            let num_peers_applied = self.state.lock().await.match_index.iter().filter(|(_, &applied_index)| applied_index >= i).collect::<Vec<_>>().len() + 1;
-                            // Make sure that i is in this term
-                            let correct_term = self.state.lock().await.log.iter().filter(|log| log.index == i && log.term != current_term).collect::<Vec<_>>().is_empty();
-                                if (num_peers_applied > num_peers / 2) && correct_term {
-                                self.state.lock().await.committed_index = i;
-                                break
-                            }
-                        }
+                        self.replicate_to_peers().await?;
                     }
                     _ = shutdown.changed() => { return Ok(()); }
                 }
@@ -920,8 +944,6 @@ impl Skiff {
                 };
             }
         }
-
-        Ok(())
     }
 
     async fn run_election(&self) -> Result<(), Error> {
@@ -1107,6 +1129,7 @@ impl skiff_proto::skiff_server::Skiff for Skiff {
         .await;
         self.reset_heartbeat_timer().await;
 
+        // Check to see if log exists at entry_request.prev_log_index
         if entry_request.prev_log_index > 0 {
             let mut found_matching_log = false;
             for log in &self.state.lock().await.log {
@@ -1222,7 +1245,9 @@ impl skiff_proto::skiff_server::Skiff for Skiff {
 
         if let std::collections::hash_map::Entry::Vacant(e) = cluster_config.entry(id) {
             e.insert(addr);
-            self.log(Action::Configure(cluster_config.clone())).await;
+            self.log(Action::Configure(cluster_config.clone()))
+                .await
+                .map_err(|_| Status::internal("failed to log entry"))?;
         }
 
         let last_log_index = self.get_last_log_index().await;
@@ -1265,7 +1290,9 @@ impl skiff_proto::skiff_server::Skiff for Skiff {
             return Err(Status::not_found("server not found in cluster"));
         }
 
-        self.log(Action::Configure(cluster_config.clone())).await;
+        self.log(Action::Configure(cluster_config.clone()))
+            .await
+            .map_err(|_| Status::internal("failed to log entry"))?;
 
         {
             let mut state = self.state.lock().await;
@@ -1349,7 +1376,8 @@ impl skiff_proto::skiff_server::Skiff for Skiff {
         let insert_request = request.into_inner();
         let commit_arc = self
             .log(Action::Insert(insert_request.key, insert_request.value))
-            .await;
+            .await
+            .map_err(|_| Status::internal("failed to log entry"))?;
 
         let (_, notify) = &*commit_arc;
         tokio::time::timeout(Duration::from_secs(5), notify.notified())
@@ -1374,7 +1402,10 @@ impl skiff_proto::skiff_server::Skiff for Skiff {
         }
 
         let delete_request = request.into_inner();
-        let commit_arc = self.log(Action::Delete(delete_request.key)).await;
+        let commit_arc = self
+            .log(Action::Delete(delete_request.key))
+            .await
+            .map_err(|_| Status::internal("failed to log entry"))?;
 
         let (_, notify) = &*commit_arc;
         tokio::time::timeout(Duration::from_secs(5), notify.notified())
@@ -1441,5 +1472,12 @@ impl skiff_proto::skiff_server::Skiff for Skiff {
         let stream = ReceiverStream::new(receiver).map(Ok);
 
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn install_snapshot(
+        &self,
+        _request: Request<SnapshotRequest>,
+    ) -> Result<Response<SnapshotReply>, Status> {
+        todo!()
     }
 }

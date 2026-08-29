@@ -1,5 +1,8 @@
 use crate::{error::Error, Skiff};
-use std::net::Ipv4Addr;
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
 
 /// Builder for constructing a [`Skiff`] node.
 ///
@@ -19,7 +22,7 @@ use std::net::Ipv4Addr;
 pub struct Builder {
     bind_address: Ipv4Addr,
     port: u16,
-    data_dir: String,
+    data_dir: PathBuf,
 
     // If empty, we are the sole node in a new cluster.
     // Otherwise, we are joining an existing cluster.
@@ -38,7 +41,7 @@ impl Builder {
         Self {
             bind_address: Ipv4Addr::new(127, 0, 0, 1),
             port: 9400,
-            data_dir: "/tmp/skiff".to_string(),
+            data_dir: "/tmp/skiff".into(),
             peers: vec![],
         }
     }
@@ -48,8 +51,8 @@ impl Builder {
     /// The directory is created if it does not already exist.  Reusing the
     /// same directory across restarts lets the node recover its identity and
     /// Raft log from disk.
-    pub fn set_dir(mut self, dir: &str) -> Self {
-        self.data_dir = dir.to_string();
+    pub fn set_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.data_dir = dir.as_ref().to_path_buf();
         self
     }
 
