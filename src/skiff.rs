@@ -14,8 +14,10 @@ use skiff_proto::{
     Empty, EntryReply, EntryRequest, ListKeysReply, ListKeysRequest, PrefixReply, ServerReply,
     ServerRequest, SubscribeReply, SubscribeRequest, VoteReply, VoteRequest,
 };
+use sled::IVec;
 use std::cmp::min;
-use std::path::Path;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 use std::{collections::HashMap, str::FromStr};
@@ -39,7 +41,7 @@ const KEY_LAST_APPLIED: &[u8] = b"last_applied";
 const KEY_NODE_ID: &[u8] = b"node_id";
 
 #[derive(Serialize, Deserialize)]
-struct PersistedLog {
+pub struct PersistedLog {
     index: u32,
     term: u32,
     action: Action,
@@ -132,10 +134,6 @@ fn load_raft_state(conn: &sled::Db) -> Result<(u32, Option<Uuid>, Vec<Log>, u32)
     Ok((current_term, voted_for, log, last_applied))
 }
 
-fn take_snapshot(_conn: &sled::Db) -> Result<(u32, u32, Vec<u8>), Error> {
-    todo!()
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Action {
     Insert(String, Vec<u8>),
@@ -192,6 +190,8 @@ pub struct Skiff {
     address: Ipv4Addr,
     port: u16,
     state: Arc<Mutex<State>>,
+    data_dir: PathBuf,
+
     tx_entries: Arc<Mutex<mpsc::Sender<u8>>>,
     rx_entries: Arc<Mutex<mpsc::Receiver<u8>>>,
     subscribers: Arc<Mutex<HashMap<String, Vec<mpsc::Sender<SubscribeReply>>>>>,
@@ -206,7 +206,7 @@ impl Skiff {
         data_dir: impl AsRef<Path>,
         peers: Vec<Ipv4Addr>,
     ) -> Result<Self, Error> {
-        let conn = sled::open(data_dir)?;
+        let conn = sled::open(&data_dir)?;
         let id = load_or_create_id(&conn)?;
         let (tx_entries, rx_entries) = mpsc::channel(32);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -248,6 +248,7 @@ impl Skiff {
                 log,
                 conn,
             })),
+            data_dir: data_dir.as_ref().to_path_buf(),
             tx_entries: Arc::new(Mutex::new(tx_entries)),
             rx_entries: Arc::new(Mutex::new(rx_entries)),
             subscribers: Arc::new(Mutex::new(HashMap::new())),
@@ -726,6 +727,59 @@ impl Skiff {
         self.state.lock().await.last_applied = committed_index;
 
         Ok(())
+    }
+
+    pub async fn take_snapshot(&self) -> Result<(u32, u32, Vec<u8>), Error> {
+        println!("taking snapshot");
+        let last_log_index = self.get_last_log_index().await;
+        let last_log_term = self.get_last_log_term().await;
+
+        let conn = {
+            let state = self.state.lock().await;
+            state.conn.clone()
+        };
+
+        let mut snapshot = HashMap::<String, IVec>::new();
+        let mut configuration: Option<IVec> = None;
+        for result in conn.open_tree(RAFT_LOG_TREE)?.iter().rev() {
+            let (_, value) = result?;
+            let persisted: PersistedLog = bincode::deserialize(&value)?;
+            println!("Log: {}, {}", persisted.index, persisted.term);
+            match persisted.action {
+                Action::Insert(key, _) => {
+                    snapshot.entry(key).or_insert(value);
+                }
+                Action::Delete(key) => {
+                    snapshot.entry(key).or_insert(value);
+                }
+                Action::Configure(_) => {
+                    if configuration.is_none() {
+                        configuration = Some(value);
+                    }
+                }
+            }
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        // Convert configuration + snapshot to Vec<u8>
+        // configuration is Option<IVec>
+        // None -> 0
+        // Some(IVec) -> [size, IVec]
+        match configuration {
+            Some(cfg) => {
+                buf.extend_from_slice(&(cfg.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&cfg);
+            }
+            None => buf.extend_from_slice(&[0u8; 4]),
+        }
+
+        // For each log, append [size, IVec]
+        snapshot.into_iter().for_each(|(_, log)| {
+            buf.extend_from_slice(&(log.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&log);
+        });
+
+        Ok((last_log_index, last_log_term, buf))
     }
 
     async fn reset_heartbeat_timer(&self) {
@@ -1476,8 +1530,99 @@ impl skiff_proto::skiff_server::Skiff for Skiff {
 
     async fn install_snapshot(
         &self,
-        _request: Request<SnapshotRequest>,
+        request: Request<SnapshotRequest>,
     ) -> Result<Response<SnapshotReply>, Status> {
+        let snapshot_request = request.into_inner();
+        let mut state = self.state.lock().await;
+        if snapshot_request.term < state.current_term {
+            return Ok(Response::new(SnapshotReply {
+                term: state.current_term,
+                success: false,
+            }));
+        } else if snapshot_request.term > state.current_term {
+            state.current_term = snapshot_request.term;
+            state.voted_for = None;
+
+            if let ElectionState::Leader = state.election_state {
+                state.election_state =
+                    ElectionState::Follower(snapshot_request.leader_id.parse().unwrap());
+                self.reset_heartbeat_timer().await;
+            }
+        }
+
+        let mut cursor = Cursor::new(snapshot_request.data);
+        let mut snapshot: Vec<PersistedLog> = vec![];
+
+        let mut config_size_bytes = [0u8; 4];
+        cursor.read_exact(&mut config_size_bytes).unwrap();
+        let _configuration = match u32::from_le_bytes(config_size_bytes) as usize {
+            0 => None,
+            len => {
+                let mut chunk = vec![0u8; len];
+                cursor.read_exact(&mut chunk)?;
+                let config: PersistedLog = bincode::deserialize(&chunk)
+                    .map_err(|_| Status::internal("failed to deserialize configuration"))?;
+
+                Some(config)
+            }
+        };
+
+        loop {
+            let mut len_bytes = [0u8; 4];
+            if cursor.read_exact(&mut len_bytes).is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            let mut chunk = vec![0u8; len];
+            cursor.read_exact(&mut chunk).unwrap();
+            snapshot.push(bincode::deserialize(&chunk).unwrap());
+        }
+
+        // let last_log_index = self.get_last_log_index().await;
+        // let new_term = entry_request.term;
+        // let mut appended_entries = false;
+
+        // for new_log in entry_request.entries {
+        //     if new_log.index > last_log_index {
+        //         trace!("appending log entry");
+        //         let log_entry = Log {
+        //             index: new_log.index,
+        //             term: new_log.term,
+        //             action: match skiff_proto::Action::try_from(new_log.action) {
+        //                 Ok(skiff_proto::Action::Insert) => {
+        //                     Action::Insert(new_log.key, new_log.value.unwrap())
+        //                 }
+        //                 Ok(skiff_proto::Action::Delete) => Action::Delete(new_log.key),
+        //                 Ok(skiff_proto::Action::Configure) => Action::Configure(
+        //                     bincode::deserialize(&new_log.value.unwrap()).unwrap(),
+        //                 ),
+        //                 Err(_) => return Err(Status::invalid_argument("Invalid action")),
+        //             },
+        //             committed: Arc::new((Mutex::new(false), Notify::new())),
+        //         };
+        //         persist_log_entry(&conn, &log_entry)
+        //             .map_err(|_| Status::internal("failed to persist log entry"))?;
+        //         self.state.lock().await.log.push(log_entry);
+        //         appended_entries = true;
+        //     }
+        // }
+
+        // // Flush to stable storage before responding — required by Raft safety
+        // if term_changed || appended_entries {
+        //     if term_changed {
+        //         persist_hard_state(&conn, new_term, None)
+        //             .map_err(|_| Status::internal("failed to persist hard state"))?;
+        //     }
+        //     conn.flush_async()
+        //         .await
+        //         .map_err(|_| Status::internal("failed to flush"))?;
+        // }
+
+        // if entry_request.leader_commit > self.get_commit_index().await {
+        //     self.state.lock().await.committed_index =
+        //         min(entry_request.leader_commit, self.get_last_log_index().await);
+        // }
+
         todo!()
     }
 }
