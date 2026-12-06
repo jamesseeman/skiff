@@ -1,94 +1,86 @@
-use thiserror::Error;
+use crate::raft::{self, NodeId, StorageError};
 
-/// All errors that can be returned by skiff.
-#[derive(Debug, Error)]
-#[error("error")]
+/// Errors returned by the skiff node and client.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    /// A node failed to register itself with any peer in the cluster.
-    #[error("Failed to join cluster")]
+    /// The node could not register itself with any peer in the cluster.
+    #[error("failed to join the cluster through any peer")]
     ClusterJoinFailed,
 
-    /// The cluster could not be initialized (e.g. sled could not be opened).
-    #[error("Failed to initialize cluster")]
-    ClusterInitFailed,
-
-    /// An address string could not be parsed as a valid IPv4 address.
-    #[error("Invalid node address")]
-    InvalidAddress,
-
-    /// The gRPC server could not bind to the requested address and port.
-    #[error("Failed to start RPC server")]
-    RPCBindFailed(tonic::transport::Error),
+    /// An address could not be parsed.
+    #[error("invalid node address {0:?}")]
+    InvalidAddress(String),
 
     /// The data directory could not be created.
-    #[error("Failed to create data directory")]
-    DataDirectoryCreateFailed(std::io::Error),
+    #[error("failed to create data directory")]
+    DataDirectoryCreateFailed(#[source] std::io::Error),
 
-    /// A sled database operation failed.
-    #[error("Failed to open sled database")]
-    SledError(sled::Error),
+    /// Raft storage failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 
-    /// The client could not connect to any node in the cluster address list.
-    #[error("Client failed to connect")]
+    /// The Raft core rejected an operation or found inconsistent state.
+    #[error(transparent)]
+    Raft(#[from] raft::Error),
+
+    /// The gRPC server could not bind, or a connection failed.
+    #[error("transport error")]
+    Transport(#[from] tonic::transport::Error),
+
+    /// The client could not connect to any node in its address list.
+    #[error("client failed to connect to any node")]
     ClientConnectFailed,
 
-    /// A gRPC call to a cluster node returned an error status.
-    #[error("RPC client call failed")]
-    RPCCallFailed,
+    /// A gRPC call returned an error status.
+    #[error("RPC failed: {0}")]
+    Rpc(#[from] Box<tonic::Status>),
 
-    /// Stored bytes could not be deserialized into the expected type.
-    #[error("Deserialize failed")]
-    DeserializeFailed,
+    /// Stored bytes could not be deserialized into the requested type.
+    #[error("failed to deserialize value")]
+    DeserializeFailed(#[source] bincode::Error),
 
-    /// A value could not be serialized with bincode.
-    #[error("Serialize failed")]
-    SerializeFailed(bincode::Error),
-
-    /// The cluster did not acknowledge an insert within the timeout.
-    #[error("Insert failed")]
-    InsertFailed,
-
-    /// No `Configure` entry was found in the Raft log.
-    #[error("Missing cluster configuration")]
-    MissingClusterConfig,
-
-    /// The requested peer UUID is not in the current cluster configuration.
-    #[error("Peer not found")]
-    PeerNotFound,
-
-    /// A gRPC connection to a peer could not be established.
-    #[error("Failed to connect to peer")]
-    PeerConnectFailed,
+    /// A value could not be serialized.
+    #[error("failed to serialize value")]
+    SerializeFailed(#[source] bincode::Error),
 
     /// The subscription stream was closed by the server.
-    #[error("Subscriber stream closed")]
+    #[error("subscription stream closed")]
     StreamClosed,
 
     /// No leader was elected within the requested timeout.
-    #[error("Timed out waiting for leader election")]
+    #[error("timed out waiting for a leader")]
     LeaderElectionTimeout,
+
+    /// [`Skiff::start`](crate::Skiff::start) was called twice.
+    #[error("node already started")]
+    AlreadyStarted,
+
+    /// The node is not the leader and does not know who is.
+    #[error("no known leader")]
+    NoLeader,
+
+    /// The node shut down before the operation completed.
+    #[error("node shut down")]
+    Shutdown,
+
+    /// The node lost leadership while the operation was in flight. It may or
+    /// may not have taken effect.
+    #[error("leadership changed; outcome unknown")]
+    LeadershipLost,
+
+    /// The operation did not complete in time. It may or may not have taken
+    /// effect.
+    #[error("timed out")]
+    Timeout,
+
+    /// The node is not a member of the cluster.
+    #[error("node {0} not found")]
+    PeerNotFound(NodeId),
 }
 
-impl From<tonic::transport::Error> for Error {
-    fn from(err: tonic::transport::Error) -> Self {
-        Self::RPCBindFailed(err)
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(err: std::io::Error) -> Self {
-        Self::DataDirectoryCreateFailed(err)
-    }
-}
-
-impl From<sled::Error> for Error {
-    fn from(err: sled::Error) -> Self {
-        Self::SledError(err)
-    }
-}
-
-impl From<bincode::Error> for Error {
-    fn from(err: bincode::Error) -> Self {
-        Self::SerializeFailed(err)
+impl From<tonic::Status> for Error {
+    fn from(status: tonic::Status) -> Self {
+        Error::Rpc(Box::new(status))
     }
 }
