@@ -23,6 +23,11 @@ pub struct Config {
     pub election_ticks: u32,
     /// Upper bound on entries carried by one AppendEntries message.
     pub max_entries_per_message: usize,
+    /// How long the leader waits for a snapshot it sent to be answered
+    /// before sending a fresh one. Transports that know a transfer's outcome
+    /// should report it with [`Raft::report_snapshot`] instead of relying on
+    /// this; it must comfortably exceed the time to transfer a snapshot.
+    pub snapshot_timeout_ticks: u32,
 }
 
 impl Default for Config {
@@ -31,6 +36,7 @@ impl Default for Config {
             heartbeat_ticks: 3,
             election_ticks: 10,
             max_entries_per_message: 256,
+            snapshot_timeout_ticks: 100,
         }
     }
 }
@@ -45,6 +51,11 @@ impl Config {
         }
         if self.max_entries_per_message == 0 {
             return Err(Error::Config("max_entries_per_message must be at least 1"));
+        }
+        if self.snapshot_timeout_ticks <= self.election_ticks {
+            return Err(Error::Config(
+                "snapshot_timeout_ticks must exceed election_ticks",
+            ));
         }
         Ok(())
     }
@@ -127,6 +138,10 @@ struct Progress {
     acked_seq: u64,
     /// Answered anything since the last check-quorum.
     recent_active: bool,
+    /// Snapshot state: index of the snapshot in flight, and ticks since it
+    /// was sent.
+    pending_snapshot: Index,
+    snapshot_elapsed: u32,
 }
 
 impl Progress {
@@ -138,6 +153,8 @@ impl Progress {
             probe_sent: false,
             acked_seq: 0,
             recent_active: true,
+            pending_snapshot: 0,
+            snapshot_elapsed: 0,
         }
     }
 }
@@ -367,6 +384,17 @@ impl<S: Storage> Raft<S> {
                         "lost contact with quorum, stepping down"
                     );
                     return self.become_follower(self.term, None);
+                }
+            }
+            let timeout = self.config.snapshot_timeout_ticks;
+            for p in self.progress.values_mut() {
+                if p.state == ProgressState::Snapshot {
+                    p.snapshot_elapsed += 1;
+                    if p.snapshot_elapsed >= timeout {
+                        // Never answered and never reported: try again.
+                        p.state = ProgressState::Probe;
+                        p.probe_sent = false;
+                    }
                 }
             }
             if self.heartbeat_elapsed >= self.config.heartbeat_ticks {
@@ -679,6 +707,22 @@ impl<S: Storage> Raft<S> {
         Ok(())
     }
 
+    /// Report the outcome of sending a snapshot to `peer`, for transports
+    /// that know it. `delivered: false` (the transfer failed or was
+    /// abandoned) makes the leader send a fresh snapshot instead of waiting
+    /// for [`Config::snapshot_timeout_ticks`]. `delivered: true` keeps waiting
+    /// for the peer's answer.
+    pub fn report_snapshot(&mut self, peer: NodeId, delivered: bool) {
+        if let Some(pr) = self.progress.get_mut(&peer)
+            && pr.state == ProgressState::Snapshot
+            && !delivered
+        {
+            debug!(id = self.id, peer, "snapshot transfer failed");
+            pr.state = ProgressState::Probe;
+            pr.probe_sent = false;
+        }
+    }
+
     /// Sync pending writes and collect outputs.
     pub fn take_ready(&mut self) -> Result<Ready, Error> {
         if self.must_sync {
@@ -848,11 +892,6 @@ impl<S: Storage> Raft<S> {
                 >= m.quorum()
         };
         for p in self.progress.values_mut() {
-            if p.state == ProgressState::Snapshot && !p.recent_active {
-                // The snapshot or its answer was lost; try again.
-                p.state = ProgressState::Probe;
-                p.probe_sent = false;
-            }
             p.recent_active = false;
         }
         active
@@ -884,6 +923,23 @@ impl<S: Storage> Raft<S> {
             return Ok(());
         };
         match pr.state {
+            // A snapshot is in flight: no entries, but keep heartbeating so
+            // the peer counts toward check-quorum, keeps its election timer
+            // quiet and acks read-index rounds. `prev_log_index` 0 always
+            // matches and `leader_commit` 0 moves nothing, so this can't
+            // truncate or commit anything on the peer.
+            ProgressState::Snapshot if heartbeat => {
+                let msg = Message::AppendEntries {
+                    term: self.term,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: Vec::new(),
+                    leader_commit: 0,
+                    seq: self.seq,
+                };
+                self.send(to, msg);
+                return Ok(());
+            }
             ProgressState::Snapshot => return Ok(()),
             ProgressState::Probe if pr.probe_sent && !heartbeat => return Ok(()),
             _ => {}
@@ -936,6 +992,8 @@ impl<S: Storage> Raft<S> {
             pr.state = ProgressState::Snapshot;
             pr.next = snapshot.meta.index + 1;
             pr.probe_sent = false;
+            pr.pending_snapshot = snapshot.meta.index;
+            pr.snapshot_elapsed = 0;
         }
         debug!(
             id = self.id,
@@ -1061,6 +1119,12 @@ impl<S: Storage> Raft<S> {
         pr.recent_active = true;
         pr.acked_seq = pr.acked_seq.max(seq);
 
+        if success && pr.state == ProgressState::Snapshot && index < pr.pending_snapshot {
+            // A heartbeat answer while the snapshot is still in flight.
+            pr.matched = pr.matched.max(index);
+            self.advance_reads();
+            return Ok(());
+        }
         if success {
             pr.matched = pr.matched.max(index);
             pr.next = pr.next.max(index + 1);

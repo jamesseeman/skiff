@@ -45,7 +45,7 @@ fn get_leader() -> Result<Skiff, Box<dyn std::error::Error>> {
 }
 
 fn get_follower(address: &str) -> Result<Skiff, Box<dyn std::error::Error>> {
-    let dir = format!("target/tmp/test/{}", &address);
+    let dir = format!("target/tmp/test/{}", address);
     if Path::exists(Path::new(&dir)) {
         fs::remove_dir_all(&dir)?;
     }
@@ -194,9 +194,9 @@ async fn two_node_cluster() {
 
     let follower = get_follower("127.0.0.2").unwrap();
     let follower_clone = follower.clone();
-    let _ = tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let _ = follower_clone.start().await;
-    });
+    }));
 
     // Wait for the follower to join and the cluster config to replicate.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -270,11 +270,15 @@ async fn get_prefixes() {
         .unwrap();
     let mut client = get_client().await.unwrap();
     assert_eq!(Vec::<String>::new(), client.get_prefixes().await.unwrap());
-    client.insert::<String>("parent/foo", "bar".into()).await;
+    client
+        .insert::<String>("parent/foo", "bar".into())
+        .await
+        .unwrap();
     assert_eq!(vec!["parent"], client.get_prefixes().await.unwrap());
     client
         .insert::<String>("grandparent/parent/foo", "bar".into())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         vec!["parent", "grandparent/parent"],
         client.get_prefixes().await.unwrap()
@@ -297,14 +301,19 @@ async fn list_prefixes() {
     let mut client = get_client().await.unwrap();
     assert_eq!(Vec::<String>::new(), client.list_keys("").await.unwrap());
 
-    client.insert::<String>("foo", "bar".into()).await;
-    client.insert::<String>("parent/foo", "bar".into()).await;
+    client.insert::<String>("foo", "bar".into()).await.unwrap();
+    client
+        .insert::<String>("parent/foo", "bar".into())
+        .await
+        .unwrap();
     client
         .insert::<String>("parent/child/foo", "bar".into())
-        .await;
+        .await
+        .unwrap();
     client
         .insert::<String>("grandparent/parent/foo", "bar".into())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         vec![
             "foo",
@@ -337,14 +346,19 @@ async fn watch_prefix() {
     let mut client2: Client = get_client().await.unwrap();
 
     tokio::spawn(async move {
-        client1.insert::<String>("foo", "bar".into()).await;
-        client1.insert::<String>("parent/foo", "bar".into()).await;
+        client1.insert::<String>("foo", "bar".into()).await.unwrap();
+        client1
+            .insert::<String>("parent/foo", "bar".into())
+            .await
+            .unwrap();
         client1
             .insert::<String>("parent/child/foo", "bar".into())
-            .await;
+            .await
+            .unwrap();
         client1
             .insert::<String>("grandparent/parent/foo", "bar".into())
-            .await;
+            .await
+            .unwrap();
     });
 
     let mut subscriber: Subscriber = client2.watch("parent/").await.unwrap();

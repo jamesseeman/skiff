@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use skiff_rs::raft::{
-    ConfChange, Config, EntryKind, Envelope, Index, MemStorage, Membership, NodeId, Raft, Role,
-    Storage, Term,
+    ConfChange, Config, EntryKind, Envelope, Index, MemStorage, Membership, Message, NodeId, Raft,
+    Role, Storage, Term,
 };
 
 type Check = Result<(), String>;
@@ -34,6 +34,7 @@ fn config() -> Config {
         heartbeat_ticks: 2,
         election_ticks: 10,
         max_entries_per_message: 8,
+        snapshot_timeout_ticks: 40,
     }
 }
 
@@ -363,8 +364,15 @@ impl Sim {
             .take_ready()
             .map_err(|e| format!("node {id}: take_ready failed: {e}"))?;
 
+        let mut failed_snapshots = Vec::new();
         for env in ready.messages {
             if self.rng.gen_bool(self.faults.drop) {
+                // Half the time the transport notices a lost snapshot and
+                // reports it; otherwise the leader's timeout has to recover.
+                if matches!(env.message, Message::InstallSnapshot { .. }) && self.rng.gen_bool(0.5)
+                {
+                    failed_snapshots.push(env.to);
+                }
                 continue;
             }
             let at = self.now + 1 + self.rng.gen_range(0..=self.faults.max_delay);
@@ -375,6 +383,11 @@ impl Sim {
             self.inflight.push((at, env));
         }
 
+        if let Some(raft) = self.nodes.get_mut(&id).and_then(|n| n.raft.as_mut()) {
+            for peer in failed_snapshots {
+                raft.report_snapshot(peer, false);
+            }
+        }
         let (seed, now) = (self.seed, self.now);
         let fail = |what: String| format!("seed {seed} step {now}: {what}");
         let node = self.nodes.get_mut(&id).unwrap();

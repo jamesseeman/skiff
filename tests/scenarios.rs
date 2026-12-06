@@ -195,3 +195,66 @@ fn vote_survives_crash_within_term() {
         "node 3 voted twice in one term"
     );
 }
+
+/// A peer that is receiving a snapshot still gets heartbeats: it keeps
+/// counting toward the leader's quorum, stays quiet instead of starting
+/// elections, and the leader doesn't pile up fresh copies of the snapshot
+/// while the first is in flight. Before this, a transfer slower than an
+/// election timeout was re-sent every check-quorum period, so on a slow link
+/// none ever finished, and with another voter down the leader stepped down.
+#[test]
+fn snapshotting_peer_keeps_quorum_and_gets_one_snapshot() {
+    use std::cell::Cell;
+
+    let config = Config::default();
+    let mut net = Net::new(3, config.clone());
+    net.elect(1, &[1], |_| true);
+    net.run(|_| true, |_| {});
+
+    // Commit entries without node 3, then compact past them so node 3 can
+    // only catch up from a snapshot.
+    for i in 0..5u8 {
+        net.node(1).propose(vec![i]).unwrap();
+    }
+    net.run(|e| e.from != 3 && e.to != 3, |_| {});
+    let applied = net.nodes[&1].applied_index();
+    net.node(1).compact(applied, Vec::new()).unwrap();
+
+    // Node 2 goes down. Node 3 is reachable, but its snapshot is "in
+    // flight" for five election timeouts: never delivered, never reported.
+    let snapshots = Cell::new(0);
+    for _ in 0..config.election_ticks * 5 {
+        net.node(1).tick().unwrap();
+        net.node(3).tick().unwrap();
+        net.run(
+            |e| {
+                if matches!(e.message, Message::InstallSnapshot { .. }) {
+                    snapshots.set(snapshots.get() + 1);
+                    return false;
+                }
+                e.from != 2 && e.to != 2
+            },
+            |net| {
+                assert_eq!(
+                    net.nodes[&3].role(),
+                    Role::Follower,
+                    "node 3 started an election"
+                );
+            },
+        );
+    }
+    assert_eq!(net.nodes[&1].role(), Role::Leader, "leader lost its quorum");
+    assert_eq!(
+        snapshots.get(),
+        1,
+        "leader re-sent the snapshot while one was in flight"
+    );
+
+    // A reported failure gets a fresh snapshot right away.
+    net.node(1).report_snapshot(3, false);
+    for _ in 0..config.heartbeat_ticks {
+        net.node(1).tick().unwrap();
+    }
+    net.run(|e| e.from != 2 && e.to != 2, |_| {});
+    assert_eq!(net.nodes[&3].applied_index(), net.nodes[&1].applied_index());
+}

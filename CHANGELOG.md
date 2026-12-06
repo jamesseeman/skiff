@@ -38,6 +38,7 @@ Source compatible: `Builder` (`set_dir`, `bind`, `port`, `join_cluster`, `build`
 - Pre-vote and check-quorum leases.
 - Learners with automatic promotion; `Client::add_node`.
 - Snapshots and log compaction (`Builder::snapshot_threshold`), including snapshot install for lagging followers.
+- `Raft::report_snapshot(peer, delivered)` and `Config::snapshot_timeout_ticks`. The leader keeps heartbeating a follower while its snapshot is in flight, so that follower still counts toward check-quorum and doesn't start elections, and it sends a fresh snapshot only when the transport reports a failure or the timeout expires. Previously it re-sent the snapshot every check-quorum period; transfers slower than an election timeout then never finished (parallel copies split the bandwidth), and with another voter down the leader stepped down. Found by arcaneum's quinn spike.
 - `Builder::tick_interval`, `timeouts` and `request_timeout`.
 - `Skiff::status` and `membership`.
 - `Subscriber::next_event`, which also reports deletes.
