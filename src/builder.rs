@@ -1,29 +1,34 @@
-use crate::{error::Error, Skiff};
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
 
-/// Builder for constructing a [`Skiff`] node.
-///
-/// Call [`Builder::new`] to create a builder with sensible defaults, configure
-/// it with the chainable setter methods, then call [`Builder::build`] to
-/// obtain a [`Skiff`] instance ready to be started with [`Skiff::start`].
+use crate::{Skiff, error::Error, node::NodeOptions, raft};
+
+/// Builder for a [`Skiff`] node.
 ///
 /// # Defaults
 ///
-/// | Setting      | Default value       |
-/// |--------------|---------------------|
-/// | Bind address | `127.0.0.1`         |
-/// | Port         | `9400`              |
-/// | Data dir     | `/tmp/skiff`        |
-/// | Peers        | *(none — solo node)*|
+/// | Setting             | Default              |
+/// |---------------------|----------------------|
+/// | Bind address        | `127.0.0.1`          |
+/// | Port                | `9400`               |
+/// | Data dir            | `/tmp/skiff`         |
+/// | Peers               | none: a new cluster  |
+/// | Tick                | 25 ms                |
+/// | Heartbeat           | every 3 ticks        |
+/// | Election timeout    | 10–20 ticks          |
+/// | Snapshot threshold  | every 1000 entries   |
+/// | Request timeout     | 5 s                  |
 #[derive(Debug, Clone)]
 pub struct Builder {
     bind_address: Ipv4Addr,
     port: u16,
-    data_dir: String,
-
-    // If empty, we are the sole node in a new cluster.
-    // Otherwise, we are joining an existing cluster.
+    data_dir: PathBuf,
+    // Empty: bootstrap a new cluster (on first start). Otherwise join
+    // through these peers (on first start).
     peers: Vec<Ipv4Addr>,
+    tick: Duration,
+    raft: raft::Config,
+    snapshot_threshold: u64,
+    request_timeout: Duration,
 }
 
 impl Default for Builder {
@@ -33,60 +38,108 @@ impl Default for Builder {
 }
 
 impl Builder {
-    /// Create a new builder with default settings.
     pub fn new() -> Self {
         Self {
             bind_address: Ipv4Addr::new(127, 0, 0, 1),
             port: 9400,
-            data_dir: "/tmp/skiff".to_string(),
-            peers: vec![],
+            data_dir: PathBuf::from("/tmp/skiff"),
+            peers: Vec::new(),
+            tick: Duration::from_millis(25),
+            raft: raft::Config::default(),
+            snapshot_threshold: 1000,
+            request_timeout: Duration::from_secs(5),
         }
     }
 
-    /// Set the directory where sled will store persistent data.
-    ///
-    /// The directory is created if it does not already exist.  Reusing the
-    /// same directory across restarts lets the node recover its identity and
-    /// Raft log from disk.
+    /// Directory for the sled database. Created if missing. Reusing it across
+    /// restarts keeps the node's identity, log and data.
     pub fn set_dir(mut self, dir: &str) -> Self {
-        self.data_dir = dir.to_string();
+        self.data_dir = PathBuf::from(dir);
         self
     }
 
-    /// Set the IPv4 address this node will bind its gRPC listener to.
+    /// IPv4 address to bind the gRPC listener to; also the address this node
+    /// advertises to its peers.
     pub fn bind(mut self, address: Ipv4Addr) -> Self {
         self.bind_address = address;
         self
     }
 
-    /// Override the TCP port used for inter-node and client gRPC traffic.
-    ///
-    /// Defaults to `9400`.  All nodes in a cluster must use the same port.
+    /// Port for inter-node and client traffic. Peers given to
+    /// [`join_cluster`](Builder::join_cluster) are assumed to use the same port.
     pub fn port(mut self, port: u16) -> Self {
         self.port = port;
         self
     }
 
-    /// Provide the addresses of existing cluster members.
+    /// Join an existing cluster through these peers. Only used when the data
+    /// directory is empty; a node that has state rejoins on its own. Without
+    /// peers, a node with an empty data directory bootstraps a new
+    /// single-node cluster.
     ///
-    /// When peers are supplied the node will contact one of them on startup
-    /// and register itself via the `add_server` RPC.  Omit this (or pass an
-    /// empty vec) when bootstrapping the very first node of a new cluster.
+    /// The node joins as a learner and is promoted to voter once caught up.
+    ///
+    /// ```no_run
+    /// use skiff_rs::Builder;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let node1 = Builder::new()
+    ///     .set_dir("/tmp/node1")
+    ///     .bind("127.0.0.1".parse()?)
+    ///     .build()?;
+    ///
+    /// let node2 = Builder::new()
+    ///     .set_dir("/tmp/node2")
+    ///     .bind("127.0.0.2".parse()?)
+    ///     .join_cluster(vec!["127.0.0.1".parse()?])
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn join_cluster(mut self, peers: Vec<Ipv4Addr>) -> Self {
         self.peers = peers;
         self
     }
 
-    /// Build the [`Skiff`] node.
-    ///
-    /// Opens (or creates) the sled database, loads any previously persisted
-    /// Raft state, and returns a node ready to be started.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] if the data directory cannot be created or the
-    /// sled database cannot be opened.
+    /// Length of one Raft tick. Heartbeat and election timeouts are
+    /// multiples of it.
+    pub fn tick_interval(mut self, tick: Duration) -> Self {
+        self.tick = tick;
+        self
+    }
+
+    /// Heartbeat interval and base election timeout, in ticks. Nodes far
+    /// apart (across a WAN) want a larger election timeout.
+    pub fn timeouts(mut self, heartbeat_ticks: u32, election_ticks: u32) -> Self {
+        self.raft.heartbeat_ticks = heartbeat_ticks;
+        self.raft.election_ticks = election_ticks;
+        self
+    }
+
+    /// Take a snapshot and compact the log every this many applied entries.
+    pub fn snapshot_threshold(mut self, entries: u64) -> Self {
+        self.snapshot_threshold = entries;
+        self
+    }
+
+    /// How long a request waits for the cluster before failing.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Open (or create) the data directory and build the node. Run it with
+    /// [`Skiff::start`].
     pub fn build(self) -> Result<Skiff, Error> {
-        Skiff::new(self.bind_address, self.port, self.data_dir, self.peers)
+        Skiff::new(NodeOptions {
+            address: self.bind_address,
+            port: self.port,
+            data_dir: self.data_dir,
+            peers: self.peers,
+            tick: self.tick,
+            raft: self.raft,
+            snapshot_threshold: self.snapshot_threshold,
+            request_timeout: self.request_timeout,
+        })
     }
 }

@@ -1,90 +1,45 @@
 //! # skiff
 //!
-//! An embedded [Raft](https://raft.github.io/) consensus library backed by
-//! [sled](https://docs.rs/sled).  Skiff lets you embed a replicated key-value
-//! store directly in your application without running a separate consensus
-//! service.
+//! An embeddable [Raft](https://raft.github.io/) consensus library in two
+//! layers:
 //!
-//! ## Architecture
+//! - [`raft`]: a sans-IO Raft core. No network, no clock, storage behind a
+//!   trait. Embed it in your own runtime and transport, and test it under
+//!   deterministic simulation. Always available.
+//! - [`Skiff`] / [`Client`] (feature `node`, on by default): a ready-made
+//!   replicated key-value node built on the core, with sled storage and a
+//!   gRPC transport.
 //!
-//! Each participating process runs a [`Skiff`] node.  Nodes elect a leader
-//! among themselves using the Raft protocol.  All writes are routed to the
-//! leader, replicated to a majority of followers, and only acknowledged once
-//! they are durably committed.  Followers automatically forward client
-//! requests to the current leader, so callers can connect to any node.
-//!
-//! Persistent state (Raft hard state, the log, and applied key-value data) is
-//! stored in a [sled](https://docs.rs/sled) embedded database.  A node that
-//! restarts will recover its identity and log from disk and re-join the
-//! cluster without any manual intervention.
-//!
-//! ## Quick start
-//!
-//! ```no_run
-//! use std::net::Ipv4Addr;
-//! use skiff_rs::{Builder, Client};
-//!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Build and start a single-node cluster.
-//!     let node = Builder::new()
-//!         .set_dir("/tmp/my-skiff-node")
-//!         .bind("127.0.0.1".parse()?)
-//!         .build()?;
-//!
-//!     let node_ref = node.clone();
-//!     tokio::spawn(async move { node_ref.start().await });
-//!
-//!     // Block until a leader is elected before connecting a client.
-//!     node.wait_for_leader(std::time::Duration::from_secs(2)).await?;
-//!
-//!     // Connect a client and perform some operations.
-//!     let mut client = Client::new(vec!["127.0.0.1".parse()?]);
-//!     client.connect().await?;
-//!
-//!     client.insert("greeting", "hello world").await?;
-//!     let value: Option<String> = client.get("greeting").await?;
-//!     println!("{:?}", value);
-//!
-//!     Ok(())
-//! }
-//! ```
-//!
-//! ## Multi-node cluster
-//!
-//! Pass the addresses of existing cluster members to [`Builder::join_cluster`]
-//! when constructing additional nodes.  The new node will contact one of its
-//! peers and register itself via the Raft `add_server` RPC.
-//!
-//! ```no_run
-//! use skiff_rs::Builder;
-//!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! // Node 1 – sole member of a brand-new cluster.
-//! let node1 = Builder::new()
-//!     .set_dir("/tmp/node1")
-//!     .bind("127.0.0.1".parse()?)
-//!     .build()?;
-//!
-//! // Node 2 – joins the cluster seeded by node 1.
-//! let node2 = Builder::new()
-//!     .set_dir("/tmp/node2")
-//!     .bind("127.0.0.2".parse()?)
-//!     .join_cluster(vec!["127.0.0.1".parse()?])
-//!     .build()?;
-//! # Ok(())
-//! # }
-//! ```
+//! See [`Skiff`] for a quick start and [`raft`] for using the core on its
+//! own. The README covers both in more depth.
 
+pub mod kv;
+pub mod raft;
+#[cfg(feature = "sled")]
+mod sled_storage;
+
+#[cfg(feature = "node")]
 mod builder;
+#[cfg(feature = "node")]
 mod client;
+#[cfg(feature = "node")]
 mod error;
-mod skiff;
+#[cfg(feature = "node")]
+mod node;
+#[cfg(feature = "node")]
 mod subscriber;
 
+pub use kv::KvEvent;
+#[cfg(feature = "sled")]
+pub use sled_storage::SledStorage;
+
+#[cfg(feature = "node")]
 pub use builder::Builder;
+#[cfg(feature = "node")]
 pub use client::Client;
+#[cfg(feature = "node")]
 pub use error::Error;
-pub use skiff::{ElectionState, Skiff};
+#[cfg(feature = "node")]
+pub use node::{ElectionState, NodeStatus, Skiff};
+#[cfg(feature = "node")]
 pub use subscriber::Subscriber;

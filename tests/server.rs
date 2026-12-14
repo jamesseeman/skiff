@@ -45,7 +45,7 @@ fn get_leader() -> Result<Skiff, Box<dyn std::error::Error>> {
 }
 
 fn get_follower(address: &str) -> Result<Skiff, Box<dyn std::error::Error>> {
-    let dir = format!("target/tmp/test/{}", &address);
+    let dir = format!("target/tmp/test/{}", address);
     if Path::exists(Path::new(&dir)) {
         fs::remove_dir_all(&dir)?;
     }
@@ -194,9 +194,9 @@ async fn two_node_cluster() {
 
     let follower = get_follower("127.0.0.2").unwrap();
     let follower_clone = follower.clone();
-    let _ = tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let _ = follower_clone.start().await;
-    });
+    }));
 
     // Wait for the follower to join and the cluster config to replicate.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -270,11 +270,15 @@ async fn get_prefixes() {
         .unwrap();
     let mut client = get_client().await.unwrap();
     assert_eq!(Vec::<String>::new(), client.get_prefixes().await.unwrap());
-    client.insert::<String>("parent/foo", "bar".into()).await;
+    client
+        .insert::<String>("parent/foo", "bar".into())
+        .await
+        .unwrap();
     assert_eq!(vec!["parent"], client.get_prefixes().await.unwrap());
     client
         .insert::<String>("grandparent/parent/foo", "bar".into())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         vec!["parent", "grandparent/parent"],
         client.get_prefixes().await.unwrap()
@@ -297,14 +301,19 @@ async fn list_prefixes() {
     let mut client = get_client().await.unwrap();
     assert_eq!(Vec::<String>::new(), client.list_keys("").await.unwrap());
 
-    client.insert::<String>("foo", "bar".into()).await;
-    client.insert::<String>("parent/foo", "bar".into()).await;
+    client.insert::<String>("foo", "bar".into()).await.unwrap();
+    client
+        .insert::<String>("parent/foo", "bar".into())
+        .await
+        .unwrap();
     client
         .insert::<String>("parent/child/foo", "bar".into())
-        .await;
+        .await
+        .unwrap();
     client
         .insert::<String>("grandparent/parent/foo", "bar".into())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         vec![
             "foo",
@@ -337,14 +346,19 @@ async fn watch_prefix() {
     let mut client2: Client = get_client().await.unwrap();
 
     tokio::spawn(async move {
-        client1.insert::<String>("foo", "bar".into()).await;
-        client1.insert::<String>("parent/foo", "bar".into()).await;
+        client1.insert::<String>("foo", "bar".into()).await.unwrap();
+        client1
+            .insert::<String>("parent/foo", "bar".into())
+            .await
+            .unwrap();
         client1
             .insert::<String>("parent/child/foo", "bar".into())
-            .await;
+            .await
+            .unwrap();
         client1
             .insert::<String>("grandparent/parent/foo", "bar".into())
-            .await;
+            .await
+            .unwrap();
     });
 
     let mut subscriber: Subscriber = client2.watch("parent/").await.unwrap();
@@ -626,14 +640,10 @@ async fn remove_server_from_cluster() {
     assert_eq!(2, leader.get_cluster().await.unwrap().len());
 
     let follower_id = follower.get_id();
-    let follower_addr = follower.get_address();
 
     let mut client = skiff_rs::Client::new(vec!["127.0.0.1".parse().unwrap()]);
     client.connect().await.unwrap();
-    client
-        .remove_node(follower_id, follower_addr)
-        .await
-        .unwrap();
+    client.remove_node(follower_id).await.unwrap();
 
     // Allow the Configure entry to commit and apply.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -784,4 +794,90 @@ async fn insert_timeout_leader_loss() {
     client.connect().await.unwrap();
     let result = client.insert::<String>("no_quorum", "x".into()).await;
     assert!(result.is_err(), "insert should fail when quorum is lost");
+}
+
+/// A node joining after the leader compacted its log catches up from a
+/// snapshot sent over gRPC, and the data survives losing the old leader.
+#[tokio::test]
+#[serial]
+async fn join_after_compaction_uses_snapshot() {
+    fn node(address: &str, peers: Vec<&str>) -> Skiff {
+        let dir = format!("target/tmp/test/{}", address);
+        let _ = fs::remove_dir_all(&dir);
+        let peers = peers.iter().map(|p| p.parse().unwrap()).collect();
+        skiff_rs::Builder::new()
+            .set_dir(&dir)
+            .bind(address.parse().unwrap())
+            .join_cluster(peers)
+            .snapshot_threshold(10)
+            .build()
+            .unwrap()
+    }
+
+    let leader = node("127.0.0.1", vec![]);
+    let follower1 = node("127.0.0.2", vec!["127.0.0.1"]);
+    let late = node("127.0.0.3", vec!["127.0.0.1"]);
+
+    let leader_handle = {
+        let n = leader.clone();
+        tokio::spawn(async move { n.start().await })
+    };
+    leader
+        .wait_for_leader(Duration::from_secs(2))
+        .await
+        .unwrap();
+    {
+        let n = follower1.clone();
+        tokio::spawn(async move { n.start().await });
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut client = skiff_rs::Client::new(vec!["127.0.0.1".parse().unwrap()]);
+    for i in 0u32..40 {
+        client.insert(&format!("snap/{i}"), i).await.unwrap();
+    }
+    assert!(
+        leader.status().snapshot_index > 0,
+        "leader compacted its log"
+    );
+
+    {
+        let n = late.clone();
+        tokio::spawn(async move { n.start().await });
+    }
+    let mut caught_up = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let target = leader.status().commit_index;
+        if late.status().applied_index >= target && late.status().snapshot_index > 0 {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(
+        caught_up,
+        "late joiner caught up from a snapshot: {:?}",
+        late.status()
+    );
+    assert_eq!(3, leader.get_cluster().await.unwrap().len());
+
+    // Lose the original leader; the survivors still hold everything.
+    leader.shutdown();
+    leader_handle.abort();
+    let mut survivors = skiff_rs::Client::new(vec![
+        "127.0.0.3".parse().unwrap(),
+        "127.0.0.2".parse().unwrap(),
+    ]);
+    let mut read = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(v) = survivors.get::<u32>("snap/39").await {
+            read = v;
+            if read.is_some() {
+                break;
+            }
+        }
+    }
+    assert_eq!(Some(39), read);
+    assert_eq!(40, survivors.list_keys("snap/").await.unwrap().len());
 }

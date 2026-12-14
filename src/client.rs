@@ -1,23 +1,25 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use serde::{de::DeserializeOwned, Serialize};
-use tonic::{transport::Channel, Request};
-use uuid::Uuid;
+use serde::{Serialize, de::DeserializeOwned};
+use tonic::{Request, transport::Channel};
 
 use crate::{
-    error::Error,
-    skiff::skiff_proto::{
-        skiff_client::SkiffClient, DeleteRequest, Empty, GetRequest, InsertRequest,
-        ListKeysRequest, ServerRequest, SubscribeRequest,
-    },
     Subscriber,
+    error::Error,
+    node::proto::{
+        DeleteRequest, Empty, GetRequest, InsertRequest, ListKeysRequest, ServerRequest,
+        SubscribeRequest, skiff_client::SkiffClient,
+    },
+    raft::NodeId,
 };
 
-/// A client for interacting with a skiff cluster.
+/// A client for a skiff cluster.
 ///
-/// `Client` maintains a single gRPC connection to one cluster node.  All
-/// write requests are automatically forwarded to the current leader by the
-/// node, so the client does not need to track leadership itself.
+/// Holds one gRPC connection to one node. Any node can serve any request:
+/// followers forward reads and writes to the leader. Reads are linearizable.
+///
+/// Values are serialized with bincode, so readers and writers must agree on
+/// each key's type.
 ///
 /// # Example
 ///
@@ -40,9 +42,10 @@ pub struct Client {
     cluster: Vec<Ipv4Addr>,
     port: u16,
 }
+
 impl Client {
-    /// Create a new client that will try each address in `cluster` in order
-    /// when connecting.
+    /// A client that tries each address in `cluster`, in order, when
+    /// connecting.
     pub fn new(cluster: Vec<Ipv4Addr>) -> Self {
         Self {
             conn: None,
@@ -51,232 +54,135 @@ impl Client {
         }
     }
 
-    /// Override the port used to connect to cluster nodes. Defaults to `9400`.
+    /// Port to connect to. Defaults to `9400`.
     pub fn with_port(mut self, port: u16) -> Self {
         self.port = port;
         self
     }
 
-    /// Establish a gRPC connection to the first reachable node in the cluster.
-    ///
-    /// This is called automatically by the other methods, but can be called
-    /// explicitly to verify connectivity before performing operations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::ClientConnectFailed`] if no node in the cluster list
-    /// can be reached.
+    /// Connect to the first reachable node. Called automatically by the
+    /// other methods.
     pub async fn connect(&mut self) -> Result<(), Error> {
         if self.conn.is_some() {
             return Ok(());
         }
-
-        for peer in self.cluster.iter() {
-            match SkiffClient::connect(format!("http://{}", SocketAddrV4::new(*peer, self.port)))
-                .await
-            {
-                Ok(conn) => {
-                    self.conn = Some(conn);
-                    return Ok(());
-                }
-                Err(_) => continue,
+        for peer in &self.cluster {
+            let address = format!("http://{}", SocketAddrV4::new(*peer, self.port));
+            if let Ok(conn) = SkiffClient::connect(address).await {
+                self.conn = Some(conn);
+                return Ok(());
             }
         }
-
         Err(Error::ClientConnectFailed)
     }
 
-    /// Retrieve the value stored at `key`, deserializing it as `T`.
-    ///
-    /// Returns `Ok(None)` if the key does not exist.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the RPC fails or the stored bytes cannot be
-    /// deserialized into `T`.
+    async fn conn(&mut self) -> Result<&mut SkiffClient<Channel>, Error> {
+        self.connect().await?;
+        self.conn.as_mut().ok_or(Error::ClientConnectFailed)
+    }
+
+    /// The value at `key`, deserialized as `T`, or `None` if absent.
     pub async fn get<T: DeserializeOwned>(&mut self, key: &str) -> Result<Option<T>, Error> {
-        self.connect().await?;
-        let response = self
-            .conn
-            .as_mut()
-            .unwrap()
-            .get(Request::new(GetRequest {
-                key: key.to_string(),
-            }))
-            .await;
-
-        match response {
-            Ok(resp) => match resp.into_inner().value {
-                Some(value) => match bincode::deserialize::<T>(value.as_slice()) {
-                    Ok(value2) => Ok(Some(value2)),
-                    Err(_) => Err(Error::DeserializeFailed),
-                },
-                None => Ok(None),
-            },
-            Err(_) => Err(Error::RPCCallFailed),
-        }
+        let reply = self
+            .conn()
+            .await?
+            .get(Request::new(GetRequest { key: key.into() }))
+            .await?
+            .into_inner();
+        reply
+            .value
+            .map(|v| bincode::deserialize(&v).map_err(Error::DeserializeFailed))
+            .transpose()
     }
 
-    /// Insert or overwrite `key` with `value`.
-    ///
-    /// The call blocks until the entry has been committed to a majority of
-    /// cluster nodes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization fails, the RPC fails, or the cluster
-    /// does not commit the entry within the timeout.
+    /// Set `key` to `value`. Returns once the write is committed and applied
+    /// on the leader. An error other than a connection failure may mean the
+    /// write happened anyway (for instance [`Error::LeadershipLost`]
+    /// surfacing as an aborted RPC).
     pub async fn insert<T: Serialize>(&mut self, key: &str, value: T) -> Result<(), Error> {
-        self.connect().await?;
-        let response = self
-            .conn
-            .as_mut()
-            .unwrap()
+        let value = bincode::serialize(&value).map_err(Error::SerializeFailed)?;
+        self.conn()
+            .await?
             .insert(Request::new(InsertRequest {
-                key: key.to_string(),
-                value: bincode::serialize(&value)?.to_vec(),
+                key: key.into(),
+                value,
             }))
-            .await;
-
-        match response {
-            Ok(resp) => match resp.into_inner().success {
-                true => Ok(()),
-                false => Err(Error::RPCCallFailed),
-            },
-            Err(_) => Err(Error::RPCCallFailed),
-        }
+            .await?;
+        Ok(())
     }
 
-    /// Remove `key` from the store.
-    ///
-    /// The call blocks until the deletion has been committed to a majority of
-    /// cluster nodes.  Returns `Ok(())` even if the key did not exist.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the RPC fails or the cluster does not commit the
-    /// deletion within the timeout.
+    /// Delete `key`. Succeeds whether or not it existed.
     pub async fn remove(&mut self, key: &str) -> Result<(), Error> {
-        self.connect().await?;
-        let response = self
-            .conn
-            .as_mut()
-            .unwrap()
-            .delete(Request::new(DeleteRequest {
-                key: key.to_string(),
-            }))
-            .await;
-
-        match response {
-            Ok(resp) => match resp.into_inner().success {
-                true => Ok(()),
-                false => Err(Error::RPCCallFailed),
-            },
-            Err(_) => Err(Error::RPCCallFailed),
-        }
+        self.conn()
+            .await?
+            .delete(Request::new(DeleteRequest { key: key.into() }))
+            .await?;
+        Ok(())
     }
 
-    /// Return all key prefixes (namespace segments) currently in the store.
-    ///
-    /// Keys are organised hierarchically using `/` as a separator.  This
-    /// method returns the distinct prefix segments, e.g. `["users", "posts"]`
-    /// for a store containing `"users/alice"` and `"posts/hello"`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the RPC fails.
+    /// Every key prefix in use, in first-use order: `["users", "posts"]` for
+    /// a store holding `"users/alice"` and `"posts/hello"`.
     pub async fn get_prefixes(&mut self) -> Result<Vec<String>, Error> {
-        self.connect().await?;
-        let response = self
-            .conn
-            .as_mut()
-            .unwrap()
+        Ok(self
+            .conn()
+            .await?
             .get_prefixes(Request::new(Empty {}))
-            .await;
-
-        match response {
-            Ok(resp) => Ok(resp.into_inner().prefixes),
-            Err(_) => Err(Error::RPCCallFailed),
-        }
+            .await?
+            .into_inner()
+            .prefixes)
     }
 
-    /// Return all keys whose path starts with `prefix`.
-    ///
-    /// Pass an empty string or `"/"` to list all keys at the root level.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the RPC fails.
+    /// Keys under `prefix`. `""` or `"/"` lists every key.
     pub async fn list_keys(&mut self, prefix: &str) -> Result<Vec<String>, Error> {
-        self.connect().await?;
-        let response = self
-            .conn
-            .as_mut()
-            .unwrap()
+        Ok(self
+            .conn()
+            .await?
             .list_keys(Request::new(ListKeysRequest {
-                prefix: String::from(prefix),
+                prefix: prefix.into(),
             }))
-            .await;
-
-        match response {
-            Ok(resp) => Ok(resp.into_inner().keys),
-            Err(_) => Err(Error::RPCCallFailed),
-        }
+            .await?
+            .into_inner()
+            .keys)
     }
 
-    /// Remove a node from the cluster configuration.
-    ///
-    /// `id` and `address` must match an existing member.  The removal is
-    /// propagated through the Raft log so all surviving nodes eventually drop
-    /// the node from their cluster view.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the RPC fails or the node is not found.
-    pub async fn remove_node(&mut self, id: Uuid, address: Ipv4Addr) -> Result<(), Error> {
-        self.connect().await?;
-        let response = self
-            .conn
-            .as_mut()
-            .unwrap()
+    /// Add a node as a learner; the leader promotes it to voter once it has
+    /// caught up. `address` is the `host:port` the node serves on. Nodes
+    /// built with [`Builder::join_cluster`](crate::Builder::join_cluster) do
+    /// this themselves.
+    pub async fn add_node(&mut self, id: NodeId, address: &str) -> Result<(), Error> {
+        self.conn()
+            .await?
+            .add_server(Request::new(ServerRequest {
+                id,
+                address: address.into(),
+            }))
+            .await?;
+        Ok(())
+    }
+
+    /// Remove a node from the cluster. Returns once the removal is committed.
+    pub async fn remove_node(&mut self, id: NodeId) -> Result<(), Error> {
+        self.conn()
+            .await?
             .remove_server(Request::new(ServerRequest {
-                id: id.to_string(),
-                address: address.to_string(),
+                id,
+                address: String::new(),
             }))
-            .await;
-
-        match response {
-            Ok(resp) => match resp.into_inner().success {
-                true => Ok(()),
-                false => Err(Error::RPCCallFailed),
-            },
-            Err(_) => Err(Error::RPCCallFailed),
-        }
+            .await?;
+        Ok(())
     }
 
-    /// Subscribe to changes under `prefix`.
-    ///
-    /// Returns a [`Subscriber`] that yields a `(key, value)` pair each time
-    /// an entry whose path starts with `prefix` is inserted.  The stream
-    /// remains open until the connection is dropped or the server closes it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the RPC fails to establish the stream.
+    /// Stream inserts and deletes under `prefix`, as applied by the node
+    /// this client is connected to.
     pub async fn watch(&mut self, prefix: &str) -> Result<Subscriber, Error> {
-        self.connect().await?;
-        let response = self
-            .conn
-            .as_mut()
-            .unwrap()
+        let stream = self
+            .conn()
+            .await?
             .subscribe(Request::new(SubscribeRequest {
-                prefix: String::from(prefix),
+                prefix: prefix.into(),
             }))
-            .await;
-
-        match response {
-            Ok(resp) => Ok(Subscriber::new(resp.into_inner())),
-            Err(_) => Err(Error::RPCCallFailed),
-        }
+            .await?
+            .into_inner();
+        Ok(Subscriber::new(stream))
     }
 }

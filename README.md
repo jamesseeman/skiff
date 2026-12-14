@@ -5,30 +5,38 @@
 [![CI](https://github.com/jamesseeman/skiff/actions/workflows/ci.yml/badge.svg)](https://github.com/jamesseeman/skiff/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An embedded [Raft](https://raft.github.io/) consensus library backed by [sled](https://github.com/spacejam/sled). Skiff lets you add replicated, persistent key-value storage directly to your Rust application without running a separate consensus service.
+An embeddable [Raft](https://raft.github.io/) consensus library for Rust, in two layers:
+
+- **`skiff_rs::raft`**: a sans-IO Raft core. It never touches the network or a clock, and its storage sits behind a trait. Drive it from any runtime over any transport, and test it under deterministic simulation.
+- **`Skiff` and `Client`** (feature `node`, on by default): a ready-made replicated key-value node built on the core, with [sled](https://github.com/spacejam/sled) storage and a gRPC transport ([tonic](https://github.com/hyperium/tonic)).
+
+Upgrading from 0.1? See [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
-- Leader election and re-election
-- Log replication with majority-commit semantics
-- Hard state persistence (survives restarts)
-- Dynamic cluster membership (`add_server` / `remove_server`)
-- Follower request forwarding (connect to any node)
-- Change subscriptions (`watch` prefix for streaming updates)
-
-**Not yet implemented:** log compaction / snapshotting.
+- Leader election with pre-vote and check-quorum leases, so a partitioned or removed node can't disrupt a healthy leader
+- Log replication with majority commit, conflict hints and per-peer flow control
+- Durable hard state and log: nothing that depends on a write is sent before it is synced
+- Membership changes one server at a time, with learners that are promoted automatically once they catch up
+- Snapshots and log compaction; lagging followers catch up from a snapshot
+- Linearizable reads through read-index
+- Requests forwarded from followers to the leader, so clients can connect to any node
+- Watching a prefix for changes (inserts and deletes)
 
 ## Installation
 
 ```toml
 [dependencies]
-skiff-rs = "0.1"
+skiff-rs = "0.2"
 tokio = { version = "1", features = ["full"] }
 ```
 
-> **Note:** skiff-rs requires `protoc` to be installed at build time.
+> **Note:** the `node` feature needs `protoc` at build time.
 > On Debian/Ubuntu: `sudo apt install protobuf-compiler`
 > On macOS: `brew install protobuf`
+>
+> The core alone needs neither protoc nor tokio:
+> `skiff-rs = { version = "0.2", default-features = false }`.
 
 ## Quick start
 
@@ -63,19 +71,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Multi-node cluster
 
-Pass existing node addresses to `join_cluster` when constructing additional nodes. The new node contacts a peer and registers itself via the Raft `add_server` RPC.
+A node whose data directory is empty and which has no peers bootstraps a new cluster. A node given peers through `join_cluster` asks them to add it instead. It joins as a learner and becomes a voter once it has caught up. A node that already has state on disk ignores both settings and rejoins on its own.
 
 ```rust
 use skiff_rs::Builder;
 use std::time::Duration;
 
-// Node 1 — bootstraps a new single-node cluster.
+// Node 1 bootstraps a new single-node cluster.
 let node1 = Builder::new()
     .set_dir("/tmp/node1")
     .bind("127.0.0.1".parse()?)
     .build()?;
 
-// Node 2 — joins the cluster through node 1.
+// Node 2 joins the cluster through node 1.
 let node2 = Builder::new()
     .set_dir("/tmp/node2")
     .bind("127.0.0.2".parse()?)
@@ -84,41 +92,65 @@ let node2 = Builder::new()
 
 let node1_ref = node1.clone();
 tokio::spawn(async move { node1_ref.start().await });
-
-// Wait for node1 to elect itself leader before node2 tries to join.
 node1.wait_for_leader(Duration::from_secs(2)).await?;
 
 tokio::spawn(async move { node2.start().await });
 ```
 
+Timing is configurable with `tick_interval` and `timeouts`. Clusters spread across a WAN want longer election timeouts.
+
 ## Hierarchical keys
 
-Keys use `/` as a path separator, providing a simple namespace hierarchy:
+Keys use `/` as a path separator:
 
 ```rust
 client.insert("users/alice", alice_data).await?;
 client.insert("users/bob", bob_data).await?;
 
-// List all keys under "users/"
+// Keys under "users/"
 let keys = client.list_keys("users/").await?;
 
-// Get all top-level prefixes
+// Prefixes in use
 let prefixes = client.get_prefixes().await?; // ["users"]
 ```
+
+Prefixes match whole path segments: `"users/"` matches `"users/alice"` and `"users/admins/carol"` but not `"users2/dave"`.
 
 ## Change subscriptions
 
 ```rust
 let mut sub = client.watch("users/").await?;
 loop {
+    // Inserts only; use `sub.next_event()` to see deletes too.
     let (key, value): (String, MyType) = sub.recv().await?;
     println!("updated: {} = {:?}", key, value);
 }
 ```
 
+## Using the core directly
+
+`skiff_rs::raft::Raft` is a plain state machine. Feed it ticks, messages and proposals, then carry out what `take_ready` returns:
+
+```rust
+use skiff_rs::raft::{Config, MemStorage, Membership, Raft, Role};
+
+let mut node = Raft::new(1, Config::default(), MemStorage::new(), 42)?;
+node.bootstrap(Membership::single(1, "10.0.0.1:9400"))?;
+while node.role() != Role::Leader {
+    node.tick()?;
+}
+node.propose(b"hello".to_vec())?;
+
+let ready = node.take_ready()?; // storage is synced before this returns
+for message in ready.messages { /* send message.message to message.to */ }
+for entry in ready.committed { /* apply to your state machine */ }
+```
+
+Implement `raft::Storage` for your own persistence. `SledStorage` (feature `sled`) and `MemStorage` are provided. `MemStorage::discard_unsynced` simulates a crash for tests.
+
 ## Shutdown
 
-Call `shutdown()` before dropping a node to allow background tasks and the sled database lock to be released cleanly:
+Call `shutdown()` (or drop the `start()` future) to stop a node. The sled database lock is released once its driver task exits.
 
 ```rust
 node.shutdown();
@@ -127,20 +159,32 @@ drop(node);
 
 ## Architecture
 
-Each `Skiff` node runs two background tasks:
+The `node` feature runs one tokio task, the **driver**, which owns the Raft core, its storage and the key-value state machine. gRPC handlers send it commands over a channel, so Raft state is never shared or locked. Each peer gets its own sender task and ordered queue, so a slow or dead peer delays nobody else. Raft messages travel as one-way gRPC calls carrying a versioned envelope.
 
-- **Cluster-join task** — on startup, contacts a peer and calls `add_server` to register the node if the cluster has more than one known member.
-- **Election manager** — drives the Raft state machine: sends heartbeats as leader (every 75 ms) or fires a randomised election timeout as follower (150–300 ms).
+Persistent state lives in a single sled tree, so every log append, truncation and snapshot install is one atomic batch:
 
-All inter-node communication uses gRPC (via [tonic](https://github.com/hyperium/tonic)). Persistent state is stored in [sled](https://github.com/spacejam/sled) named trees:
+| Key | Contents |
+|-----|----------|
+| `m/version` | storage format version |
+| `m/hard_state` | current term, vote |
+| `m/snapshot_meta` | snapshot index, term, membership |
+| `m/node_id` | this node's id |
+| `s/data` | snapshot of the key-value state |
+| `l/<index>` | log entries |
 
-| Tree | Contents |
-|------|----------|
-| `__raft_meta` | current term, voted_for, last_applied, node ID |
-| `__raft_log` | Raft log entries (keyed by big-endian u32 index) |
-| `base` | root-level key-value pairs |
-| `base_<prefix>` | key-value pairs under a namespace prefix |
+The key-value state is rebuilt from the snapshot plus the committed log after a restart.
+
+## Testing
+
+```sh
+cargo test                                            # everything
+cargo test --no-default-features --test simulation    # just the core, no protoc needed
+SKIFF_SIM_SEEDS=2000 cargo test --release --test simulation
+SKIFF_SIM_SEED=1234 cargo test --test simulation      # replay one seed
+```
+
+The simulation runs whole clusters in one thread under a seeded RNG. It delays, reorders, drops and duplicates messages, partitions the network, crashes nodes (losing unsynced writes) and restarts them, skews their clocks, and changes membership and compacts logs along the way. After every step it checks election safety, state-machine safety, durability of acknowledged writes and read linearizability, and it finishes each run with a liveness check. `tests/scenarios.rs` scripts the cases random search reaches only rarely, such as the figure-8 commit rule and vote durability across a crash.
 
 ## Status
 
-v0.1 — suitable for experimentation and projects that can tolerate the missing features noted above. The on-disk format is not yet considered stable.
+v0.2: the on-disk format and wire protocol are versioned but not yet stable. Not yet implemented: peer authentication and TLS, leadership transfer, and chunked snapshot transfer (a snapshot travels as one message).
